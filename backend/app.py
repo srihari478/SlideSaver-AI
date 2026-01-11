@@ -9,6 +9,12 @@ import requests
 import google.generativeai as genai 
 from io import BytesIO
 import time
+import random
+
+# --- CHARTING LIBRARIES ---
+import matplotlib
+matplotlib.use('Agg') # Required for servers to prevent GUI errors
+import matplotlib.pyplot as plt
 
 app = Flask(__name__)
 CORS(app)
@@ -16,10 +22,6 @@ CORS(app)
 # --- 1. CONFIGURATION ---
 GENAI_API_KEY = "AIzaSyBxz1DmbZ7-8GPlzwFeYG2wBq81W9pkD_A"
 genai.configure(api_key=GENAI_API_KEY)
-
-# *** THE FIX: SWITCH TO THE STABLE ALIAS ***
-# 'gemini-flash-latest' points to the current best standard model (usually 1.5 Flash)
-# This usually avoids the "Limit: 0" errors of the experimental 2.0 models.
 model = genai.GenerativeModel('gemini-flash-latest') 
 
 # --- THEME ENGINE ---
@@ -47,7 +49,6 @@ def apply_theme(slide, theme_name):
 def get_ai_content(topic, section):
     prompt = f"Write 3 short, punchy bullet points for a presentation slide about '{section}' regarding '{topic}'. Keep it under 50 words total. Do not use asterisks."
     
-    # Retry Logic with safer error handling
     for attempt in range(1, 4):
         try:
             print(f"    Asking Gemini (Attempt {attempt})...")
@@ -56,15 +57,11 @@ def get_ai_content(topic, section):
         except Exception as e:
             err_msg = str(e)
             print(f"    Gemini Error: {err_msg}")
-            
-            # If we hit a rate limit, wait and try again
             if "429" in err_msg:
                 print("    Rate Limit Hit. Waiting 5 seconds...")
                 time.sleep(5)
             else:
-                # If it's a different error (like 404), trying again won't help
                 return f"Error: {err_msg}"
-    
     return "Could not generate text. (Rate Limit Exceeded)"
 
 # --- IMAGE FINDER ---
@@ -82,10 +79,39 @@ def get_image_url(search_query):
         pass
     return None
 
-# --- SLIDE BUILDER ---
+# --- CHART GENERATOR (NEW!) ---
+def create_chart_image(topic, theme_name):
+    # 1. Create fake but realistic data
+    years = ['2020', '2021', '2022', '2023', '2024']
+    values = [random.randint(10, 50) for _ in range(5)]
+    # Make the data trend upwards so it looks positive
+    values.sort() 
+    
+    # 2. Setup colors based on theme
+    plt.figure(figsize=(5, 4))
+    if theme_name == 'Dark':
+        plt.style.use('dark_background')
+        bar_color = '#4CAF50' # Green
+    else:
+        plt.style.use('default')
+        bar_color = '#1976D2' # Blue
+
+    # 3. Draw the Plot
+    plt.bar(years, values, color=bar_color)
+    plt.title(f"Growth Trend: {topic}")
+    plt.xlabel("Year")
+    plt.ylabel("Impact / Value")
+    
+    # 4. Save to Memory (not disk)
+    img_buffer = BytesIO()
+    plt.savefig(img_buffer, format='png', bbox_inches='tight', dpi=100)
+    img_buffer.seek(0)
+    plt.close() # Close plot to free memory
+    return img_buffer
+
+# --- SLIDE BUILDER (Standard) ---
 def create_slide(prs, title_text, topic, section_name, theme_name):
     print(f"--> Generating slide: {title_text}")
-    
     ai_text = get_ai_content(topic, section_name)
     image_url = get_image_url(topic + " " + section_name)
 
@@ -107,7 +133,6 @@ def create_slide(prs, title_text, topic, section_name, theme_name):
     tf = content_box.text_frame
     tf.word_wrap = True
     tf.text = ai_text 
-    
     for paragraph in tf.paragraphs:
         paragraph.font.size = Pt(20)
         paragraph.font.color.rgb = text_color
@@ -118,16 +143,32 @@ def create_slide(prs, title_text, topic, section_name, theme_name):
         try:
             response = requests.get(image_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=5)
             if response.status_code == 200:
-                slide.shapes.add_picture(
-                    BytesIO(response.content), 
-                    Inches(6.0), Inches(2.0), 
-                    width=Inches(3.5), height=Inches(3.5)
-                )
+                slide.shapes.add_picture(BytesIO(response.content), Inches(6.0), Inches(2.0), width=Inches(3.5))
         except:
             pass
-    
-    # Small pause to be polite to the API
     time.sleep(2) 
+
+# --- CHART SLIDE BUILDER (NEW!) ---
+def create_chart_slide(prs, topic, theme_name):
+    print(f"--> Generating Chart Slide for {topic}")
+    
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    text_color = apply_theme(slide, theme_name)
+
+    # Title
+    title_box = slide.shapes.add_textbox(Inches(0.5), Inches(0.4), Inches(9), Inches(1))
+    tf = title_box.text_frame
+    tf.text = "Market Analysis"
+    tf.paragraphs[0].font.size = Pt(40)
+    tf.paragraphs[0].font.bold = True
+    tf.paragraphs[0].font.color.rgb = text_color
+    tf.paragraphs[0].alignment = PP_ALIGN.CENTER
+
+    # Generate Chart Image
+    chart_img = create_chart_image(topic, theme_name)
+    
+    # Place Chart in Center
+    slide.shapes.add_picture(chart_img, Inches(2.5), Inches(2.0), width=Inches(5.0))
 
 @app.route('/generate_ppt', methods=['POST'])
 def generate_ppt():
@@ -141,10 +182,15 @@ def generate_ppt():
     prs = Presentation()
     create_slide(prs, topic.upper(), topic, "Introduction", theme)
     
-    sections = ["History", "How it Works", "Benefits", "Challenges", "Future", "Conclusion"]
-    for i in range(min(count - 1, len(sections))):
+    sections = ["History", "How it Works", "Benefits", "Challenges", "Future"]
+    
+    # Add regular slides
+    for i in range(min(count - 2, len(sections))): # Reserve space for chart
         section = sections[i]
         create_slide(prs, f"{section} of {topic}", topic, section, theme)
+
+    # Add the Chart Slide near the end
+    create_chart_slide(prs, topic, theme)
 
     filename = f"{topic.replace(' ', '_')}_{theme}.pptx"
     prs.save(filename)
